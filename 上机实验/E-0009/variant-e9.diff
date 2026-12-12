@@ -1,0 +1,549 @@
+diff -urN a/nss/nss_core.c b/nss/nss_core.c
+--- a/nss/nss_core.c	2026-12-11 08:53:54.679684514 -0700
++++ b/nss/nss_core.c	2026-12-11 08:53:54.684684609 -0700
+@@ -27,8 +27,27 @@
+ 
+ #include <asm/byteorder.h>
+ 
++#include <linux/moduleparam.h>
++
+ #include "nss.h"
+ 
++/*
++ * E-0009 experiment only. With none of the parameters given the module does
++ * what the driver does.
++ *
++ * exp_no_run: 1 leaves out the last step of the release, so the core is
++ * set up and never starts to fetch.
++ * exp_fail, for the core that is wired to the Ethernet switch: 1 takes the
++ * start for failed once the firmware has written the queue to ring table,
++ * and counts the interrupt before and after the core is put back into reset;
++ * 2 takes it for failed at the moment the firmware says it is up; 3 is as 1
++ * without the counting, and the table is taken to read back wrong.
++ */
++bool exp_no_run;
++module_param(exp_no_run, bool, 0444);
++unsigned int exp_fail;
++module_param(exp_fail, uint, 0444);
++
+ static const char * const nss_reset_names[NSS_NUM_RESETS] = {
+ 	[NSS_RST_CLKRST_CLAMP]	= "clkrst-clamp",
+ 	[NSS_RST_CORE_CLAMP]	= "core-clamp",
+@@ -96,7 +115,8 @@
+ 	writel(soc->int_stat3_type, core->regs + NSS_REG_CORE_INT_STAT3_TYPE);
+ 	writel(soc->ifetch_range, core->regs + NSS_REG_CORE_IFETCH_RANGE);
+ 
+-	writel(0, core->regs + NSS_REG_RESET_CTRL);
++	if (!exp_no_run)
++		writel(0, core->regs + NSS_REG_RESET_CTRL);
+ }
+ 
+ /* For a core that was released: its buses are out of reset */
+@@ -174,7 +194,14 @@
+ 	core->ready_irq_count++;
+ 	core->ready_magic_seen = magic;
+ 
+-	if (magic == NSS_IF_MAGIC) {
++	if (magic == NSS_IF_MAGIC && exp_fail == 1 && core->eth_dev) {
++		/* Left on, to be counted */
++		if (!core->exp_seen) {
++			core->exp_seen = true;
++			core->ready_at = ktime_get();
++			complete(&core->ready);
++		}
++	} else if (magic == NSS_IF_MAGIC) {
+ 		core->ready_at = ktime_get();
+ 		disable_irq_nosync(irq);
+ 		complete(&core->ready);
+diff -urN a/nss/nss.h b/nss/nss.h
+--- a/nss/nss.h	2026-12-11 08:53:54.679684514 -0700
++++ b/nss/nss.h	2026-12-11 08:53:54.684684609 -0700
+@@ -152,6 +152,29 @@
+ 	unsigned int num_blocks;
+ };
+ 
++/* E-0009 experiment only: what is noted about each interrupt of a core */
++#define EXP_MAX_IRQS	10
++#define EXP_STAMPS	8
++
++struct nss_core;
++
++struct exp_irq {
++	struct nss_core *core;
++	int irq;
++	/* How often it came while the core was held in reset, and after */
++	unsigned int in_reset;
++	unsigned int count;
++	/* When the first ones came, in microseconds after the release */
++	s64 stamp_us[EXP_STAMPS];
++	/*
++	 * What the shared structure held when the first one came: the magic
++	 * and the numbers the firmware writes into the first two host to
++	 * firmware rings when it registers their handlers
++	 */
++	u32 first_magic;
++	u16 first_num[2];
++};
++
+ enum nss_state {
+ 	NSS_STATE_OFF,
+ 	NSS_STATE_RELEASED,
+@@ -211,8 +234,18 @@
+ 	/* When the CPU port's gate was closed, and for how long it stayed so */
+ 	ktime_t gate_closed_at;
+ 	s64 gate_closed_us;
++
++	/* E-0009 experiment only */
++	struct exp_irq exp_irq[EXP_MAX_IRQS];
++	int exp_num_irqs;
++	bool exp_released;
++	bool exp_seen;
++	bool exp_irq_kept;
+ };
+ 
++extern bool exp_no_run;
++extern unsigned int exp_fail;
++
+ /* nss_core.c */
+ int nss_core_get_resets(struct nss_core *core);
+ void nss_core_assert_reset(struct nss_core *core);
+diff -urN a/nss/nss_main.c b/nss/nss_main.c
+--- a/nss/nss_main.c	2026-12-11 08:53:54.679684514 -0700
++++ b/nss/nss_main.c	2026-12-11 08:55:39.919668491 -0700
+@@ -31,7 +31,9 @@
+ #include <linux/ioport.h>
+ #include <linux/jiffies.h>
+ #include <linux/ktime.h>
++#include <linux/delay.h>
+ #include <linux/module.h>
++#include <linux/moduleparam.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
+@@ -51,6 +53,34 @@
+ #define NSS_TABLE_TIMEOUT_US	1000000
+ #define NSS_TABLE_POLL_US	1000
+ 
++/*
++ * E-0009 experiment only. With none of the parameters given the module does
++ * what the driver does. exp_no_run and exp_fail are in nss_core.c.
++ *
++ * exp_scan: 1 requests every interrupt of a core instead of the one the
++ * driver waits for, counts each for a second while the core is held in
++ * reset and for five seconds after the release, notes what the shared
++ * structure held when each first came, and takes none of them for the
++ * firmware being up: after the five seconds it prints the shared structure
++ * and goes on if the magic is there.
++ * exp_restore_all: 1 waits for the firmware's last write to the queue to
++ * ring table instead of its clearing the host's entry, prints the table as
++ * the firmware left it, and writes the whole table back instead of the
++ * host's entry.
++ * exp_dump: 1 prints the shared structure and the blocks of host memory
++ * the firmware was given once the core is up.
++ */
++static bool exp_scan;
++module_param(exp_scan, bool, 0444);
++static bool exp_restore_all;
++module_param(exp_restore_all, bool, 0444);
++static bool exp_dump;
++module_param(exp_dump, bool, 0444);
++
++/* The last entry of the queue to ring table the firmware writes */
++#define EXP_QID2RID_LAST_WRITTEN	17
++#define EXP_QID2RID_DEPTH		64
++
+ static DEFINE_MUTEX(nss_slots_lock);
+ static struct nss_boot_slot nss_slots[NSS_MAX_CORES];
+ 
+@@ -155,6 +185,226 @@
+ 	return 0;
+ }
+ 
++static irqreturn_t exp_scan_irq(int irq, void *data)
++{
++	struct exp_irq *e = data;
++	struct nss_core *core = e->core;
++	struct nss_if_mem_map *map = core->if_map;
++
++	if (!READ_ONCE(core->exp_released)) {
++		e->in_reset++;
++		return IRQ_HANDLED;
++	}
++
++	if (!e->count) {
++		e->first_magic = le32_to_cpu(READ_ONCE(map->magic));
++		e->first_num[0] = le16_to_cpu(READ_ONCE(map->h2n_desc_if[0].padding));
++		e->first_num[1] = le16_to_cpu(READ_ONCE(map->h2n_desc_if[1].padding));
++	}
++	if (e->count < EXP_STAMPS)
++		e->stamp_us[e->count] = ktime_us_delta(ktime_get(),
++						       core->released_at);
++	e->count++;
++
++	return IRQ_HANDLED;
++}
++
++static void exp_scan_free(struct nss_core *core)
++{
++	while (core->exp_num_irqs) {
++		struct exp_irq *e = &core->exp_irq[--core->exp_num_irqs];
++
++		free_irq(e->irq, e);
++	}
++}
++
++/*
++ * Every interrupt of the core, each as the driver does it with its one:
++ * requested switched off, what is pending cleared, switched on. Then a
++ * second with the core held in reset.
++ */
++static int exp_scan_request(struct platform_device *pdev,
++			    struct nss_core *core)
++{
++	int i, n = platform_irq_count(pdev);
++	struct exp_irq *e;
++	int ret;
++
++	if (n < 0 || n > EXP_MAX_IRQS)
++		return -EINVAL;
++
++	for (i = 0; i < n; i++) {
++		e = &core->exp_irq[i];
++		e->core = core;
++		e->irq = platform_get_irq(pdev, i);
++		if (e->irq < 0) {
++			ret = e->irq;
++			goto err;
++		}
++
++		ret = request_irq(e->irq, exp_scan_irq, IRQF_NO_AUTOEN,
++				  dev_name(core->dev), e);
++		if (ret)
++			goto err;
++		core->exp_num_irqs = i + 1;
++
++		ret = irq_set_irqchip_state(e->irq, IRQCHIP_STATE_PENDING,
++					    false);
++		if (ret)
++			goto err;
++		enable_irq(e->irq);
++	}
++
++	msleep(1000);
++
++	return 0;
++
++err:
++	exp_scan_free(core);
++	return ret;
++}
++
++/* The shared structure and where the host put what the firmware asked for */
++static void exp_dump_core(struct nss_core *core)
++{
++	struct nss_boot_slot *slot = core->slot;
++	struct device *dev = core->dev;
++	unsigned int i;
++
++	dev_info(dev, "exp dump: rings n2h %pad h2n %pad\n",
++		 &core->n2h_ring_dma, &core->h2n_ring_dma);
++	for (i = 0; i < slot->num_blocks; i++)
++		dev_info(dev, "exp dump: block %u at %pad size %zu\n", i,
++			 &slot->blocks[i].dma, slot->blocks[i].size);
++	for (i = 0; i < sizeof(*core->if_map) / sizeof(u32); i += 8) {
++		const __le32 *w = (const __le32 *)core->if_map + i;
++
++		dev_info(dev, "exp dump: if_map %03x: %08x %08x %08x %08x %08x %08x %08x %08x\n",
++			 i * 4, le32_to_cpu(w[0]), le32_to_cpu(w[1]),
++			 le32_to_cpu(w[2]), le32_to_cpu(w[3]), le32_to_cpu(w[4]),
++			 le32_to_cpu(w[5]), le32_to_cpu(w[6]), le32_to_cpu(w[7]));
++	}
++}
++
++/*
++ * The five seconds after the release: every 100 microseconds or so look at
++ * the magic and at the two numbers, and note when the magic was first right
++ * and when the numbers were first the two this core's firmware registers
++ * its first two handlers with: 56 and 57 on the core that is wired to the
++ * Ethernet switch, 23 and 24 on the other. Then print what each interrupt
++ * did and the shared structure as it is after the five seconds.
++ */
++static int exp_scan_watch(struct nss_core *core)
++{
++	ktime_t end = ktime_add_ms(core->released_at, NSS_READY_TIMEOUT_MS);
++	struct nss_if_mem_map *map = core->if_map;
++	const u16 want = core->eth_dev ? 56 : 23;
++	s64 magic_us = -1, num_us = -1;
++	struct device *dev = core->dev;
++	u16 num[2];
++	u32 magic;
++	int i;
++
++	do {
++		magic = le32_to_cpu(READ_ONCE(map->magic));
++		num[0] = le16_to_cpu(READ_ONCE(map->h2n_desc_if[0].padding));
++		num[1] = le16_to_cpu(READ_ONCE(map->h2n_desc_if[1].padding));
++		if (magic_us < 0 && magic == NSS_IF_MAGIC)
++			magic_us = ktime_us_delta(ktime_get(),
++						  core->released_at);
++		if (num_us < 0 && num[0] == want && num[1] == want + 1)
++			num_us = ktime_us_delta(ktime_get(),
++						core->released_at);
++		usleep_range(100, 120);
++	} while (ktime_before(ktime_get(), end));
++
++	for (i = 0; i < core->exp_num_irqs; i++)
++		disable_irq(core->exp_irq[i].irq);
++
++	dev_info(dev, "exp scan: %d interrupts, magic %#x first right at %lld us, numbers %u %u first as expected at %lld us\n",
++		 core->exp_num_irqs, magic, magic_us, num[0], num[1], num_us);
++	for (i = 0; i < core->exp_num_irqs; i++) {
++		struct exp_irq *e = &core->exp_irq[i];
++
++		dev_info(dev, "exp scan: index %d in reset %u after release %u first magic %#x first numbers %u %u stamps %lld %lld %lld %lld %lld %lld %lld %lld\n",
++			 i, e->in_reset, e->count, e->first_magic,
++			 e->first_num[0], e->first_num[1], e->stamp_us[0],
++			 e->stamp_us[1], e->stamp_us[2], e->stamp_us[3],
++			 e->stamp_us[4], e->stamp_us[5], e->stamp_us[6],
++			 e->stamp_us[7]);
++	}
++
++	exp_scan_free(core);
++	exp_dump_core(core);
++	core->ready_at = ktime_add_us(core->released_at,
++				      magic_us < 0 ? 0 : magic_us);
++
++	return magic == NSS_IF_MAGIC ? 0 : -ETIMEDOUT;
++}
++
++/*
++ * In place of nss_edma_settle(): wait for the firmware's last write to the
++ * table, print the table as the firmware left it, and write the whole
++ * table back. With exp_fail 1 or 3 the table is left as it is and the
++ * start is taken for failed.
++ */
++static int exp_settle_all(struct nss_core *core, u32 before)
++{
++	struct device *eth = core->eth_dev;
++	struct device *dev = core->dev;
++	u32 table[EXP_QID2RID_DEPTH];
++	int ret, late;
++	u32 val;
++	int i;
++
++	late = read_poll_timeout(ipq807x_qid2rid_read, ret,
++				 ret || (val && val != before),
++				 NSS_TABLE_POLL_US, NSS_TABLE_TIMEOUT_US, false,
++				 eth, EXP_QID2RID_LAST_WRITTEN, &val);
++	if (ret) {
++		dev_err(dev, "exp: cannot read the queue to ring table: %d\n", ret);
++		return ret;
++	}
++	if (late) {
++		dev_err(dev, "exp: the firmware did not finish writing the queue to ring table\n");
++		return late;
++	}
++
++	for (i = 0; i < EXP_QID2RID_DEPTH; i++) {
++		ret = ipq807x_qid2rid_read(eth, i, &table[i]);
++		if (ret) {
++			dev_err(dev, "exp: cannot read the queue to ring table: %d\n", ret);
++			return ret;
++		}
++	}
++	for (i = 0; i < EXP_QID2RID_DEPTH; i += 8)
++		dev_info(dev, "exp: qid2rid %2d: %08x %08x %08x %08x %08x %08x %08x %08x\n",
++			 i, table[i], table[i + 1], table[i + 2], table[i + 3],
++			 table[i + 4], table[i + 5], table[i + 6],
++			 table[i + 7]);
++
++	if (exp_fail == 1 || exp_fail == 3) {
++		dev_err(dev, "exp: start taken for failed after the firmware wrote the table\n");
++		return -ECANCELED;
++	}
++
++	ret = ipq807x_qid2rid_restore_all(eth);
++	if (ret) {
++		dev_err(dev, "exp: the queue to ring table read back wrong: %d\n", ret);
++		return ret;
++	}
++
++	ret = ipq807x_cpu_rx_gate(eth, true);
++	if (ret) {
++		dev_err(dev, "exp: cannot open the CPU port RX gate: %d\n", ret);
++		return ret;
++	}
++	core->gate_closed_us = ktime_us_delta(ktime_get(),
++					      core->gate_closed_at);
++
++	return 0;
++}
++
+ /*
+  * A core that was released is put back into reset, at a failed start and
+  * when the device is unbound. The host cannot tell whether the core really
+@@ -172,6 +422,10 @@
+ 
+ 	if (core->eth_dev) {
+ 		ret = ipq807x_qid2rid_restore_all(core->eth_dev);
++		if (!ret && exp_fail == 3) {
++			dev_info(dev, "exp: the table read back right, taken for wrong\n");
++			ret = -EIO;
++		}
+ 		gate = ipq807x_cpu_rx_gate(core->eth_dev, !ret);
+ 		if (ret && gate)
+ 			dev_err(dev, "queue to ring table read back wrong after it was restored: %d, and the CPU port RX gate could not be closed: %d\n",
+@@ -186,7 +440,10 @@
+ 			dev_info(dev, "queue to ring table restored and read back, CPU port RX gate open\n");
+ 	}
+ 
+-	free_irq(core->ready_irq, core);
++	if (exp_scan)
++		exp_scan_free(core);
++	else if (!core->exp_irq_kept)
++		free_irq(core->ready_irq, core);
+ 	clk_bulk_disable_unprepare(core->num_clks, core->clks);
+ 	core->state = NSS_STATE_FAILED;
+ }
+@@ -234,6 +491,9 @@
+ 	struct nss_core *core;
+ 	struct resource *imem;
+ 	struct resource load;
++	unsigned int count[3];
++	u32 before = 0;
++	u32 seen[2];
+ 	int ret;
+ 
+ 	slot = nss_boot_slot_get(dev);
+@@ -328,23 +588,39 @@
+ 	 * it is cleared, and every interrupt that comes after the core is
+ 	 * released was raised by this start of the firmware.
+ 	 */
+-	ret = request_irq(core->ready_irq, nss_ready_irq, IRQF_NO_AUTOEN,
+-			  dev_name(dev), core);
+-	if (ret) {
+-		dev_err(dev, "cannot request the interrupt: %d\n", ret);
+-		goto err_mem;
+-	}
++	if (exp_scan) {
++		ret = exp_scan_request(pdev, core);
++		if (ret) {
++			dev_err(dev, "exp scan: cannot request the interrupts: %d\n",
++				ret);
++			goto err_mem;
++		}
++	} else {
++		ret = request_irq(core->ready_irq, nss_ready_irq,
++				  IRQF_NO_AUTOEN, dev_name(dev), core);
++		if (ret) {
++			dev_err(dev, "cannot request the interrupt: %d\n", ret);
++			goto err_mem;
++		}
+ 
+-	ret = irq_set_irqchip_state(core->ready_irq, IRQCHIP_STATE_PENDING,
+-				    false);
+-	if (ret) {
+-		dev_err(dev, "cannot clear the pending interrupt: %d\n", ret);
+-		goto err_irq;
+-	}
++		ret = irq_set_irqchip_state(core->ready_irq,
++					    IRQCHIP_STATE_PENDING, false);
++		if (ret) {
++			dev_err(dev, "cannot clear the pending interrupt: %d\n",
++				ret);
++			goto err_irq;
++		}
+ 
+-	enable_irq(core->ready_irq);
++		enable_irq(core->ready_irq);
++	}
+ 
+ 	if (core->eth_dev) {
++		ret = ipq807x_qid2rid_read(core->eth_dev,
++					   EXP_QID2RID_LAST_WRITTEN, &before);
++		if (ret) {
++			dev_err(dev, "exp: cannot read the queue to ring table: %d\n", ret);
++			goto err_irq;
++		}
+ 		ret = ipq807x_cpu_rx_gate(core->eth_dev, false);
+ 		if (ret) {
+ 			dev_err(dev, "cannot close the CPU port RX gate: %d\n", ret);
+@@ -357,17 +633,63 @@
+ 	slot->released = true;
+ 	core->state = NSS_STATE_RELEASED;
+ 	core->released_at = ktime_get();
++	WRITE_ONCE(core->exp_released, true);
+ 	nss_core_release(core);
+ 
+-	ret = nss_wait_ready(core);
+-	if (!ret && core->eth_dev)
+-		ret = nss_edma_settle(core);
++	if (exp_scan)
++		ret = exp_scan_watch(core);
++	else
++		ret = nss_wait_ready(core);
++
++	if (!ret && core->eth_dev && exp_fail == 2) {
++		seen[0] = 0;
++		seen[1] = 0;
++		ret = ipq807x_qid2rid_read(core->eth_dev,
++					   ipq807x_qid2rid_host_entry(core->eth_dev),
++					   &seen[0]);
++		if (!ret)
++			ret = ipq807x_qid2rid_read(core->eth_dev,
++						   EXP_QID2RID_LAST_WRITTEN,
++						   &seen[1]);
++		dev_err(dev, "exp: start taken for failed as the firmware said it was up, qid2rid read %d, host entry %08x last written entry %08x\n",
++			ret, seen[0], seen[1]);
++		ret = -ECANCELED;
++	}
++
++	if (!ret && core->eth_dev) {
++		if (exp_restore_all || exp_fail)
++			ret = exp_settle_all(core, before);
++		else
++			ret = nss_edma_settle(core);
++	}
++
++	if (ret && core->eth_dev && exp_fail == 1 && !exp_scan &&
++	    READ_ONCE(core->exp_seen)) {
++		/*
++		 * The interrupt was left on. Count it while the core still
++		 * runs, put the core back into reset, count it again.
++		 */
++		count[0] = READ_ONCE(core->ready_irq_count);
++		msleep(2000);
++		count[1] = READ_ONCE(core->ready_irq_count);
++		core->exp_irq_kept = true;
++		nss_boot_undo(core);
++		msleep(60000);
++		count[2] = READ_ONCE(core->ready_irq_count);
++		dev_info(dev, "exp: the interrupt came %u times in the 2 s before the reset and %u times in the 60 s after it\n",
++			 count[1] - count[0], count[2] - count[1]);
++		free_irq(core->ready_irq, core);
++		return ret;
++	}
++
+ 	if (ret) {
+ 		nss_boot_undo(core);
+ 		return ret;
+ 	}
+ 
+ 	core->state = NSS_STATE_READY;
++	if (exp_dump && !exp_scan)
++		exp_dump_core(core);
+ 
+ 	if (core->eth_dev)
+ 		dev_info(dev, "firmware %s (%zu bytes, version %s) up %lld us after release, CPU port RX gate closed for %lld us\n",
+@@ -382,7 +704,10 @@
+ 	return 0;
+ 
+ err_irq:
+-	free_irq(core->ready_irq, core);
++	if (exp_scan)
++		exp_scan_free(core);
++	else
++		free_irq(core->ready_irq, core);
+ err_mem:
+ 	nss_mem_free(core);
+ err_clk:
