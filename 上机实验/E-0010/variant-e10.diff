@@ -1,0 +1,684 @@
+--- a/nss_core.c
++++ b/nss_core.c
+@@ -28,6 +28,7 @@
+ #include <asm/byteorder.h>
+ 
+ #include "nss.h"
++bool e10_fail(int point, bool eth);
+ 
+ static const char * const nss_reset_names[NSS_NUM_RESETS] = {
+ 	[NSS_RST_CLKRST_CLAMP]	= "clkrst-clamp",
+@@ -183,7 +184,7 @@
+ 	core->ready_irq_count++;
+ 	core->ready_magic_seen = magic;
+ 
+-	if (magic == NSS_IF_MAGIC) {
++	if (magic == NSS_IF_MAGIC && !e10_fail(1, !!core->eth_dev)) {
+ 		core->ready_at = ktime_get();
+ 		disable_irq_nosync(irq);
+ 		complete(&core->ready);
+--- a/nss_ipc.c
++++ b/nss_ipc.c
+@@ -64,6 +64,7 @@
+ };
+ 
+ struct nss_request {
++	u32 call;
+ 	struct nss_buffer buf;
+ 	struct completion done;
+ 	u32 interface, type;
+@@ -97,6 +98,11 @@
+ };
+ 
+ struct nss_ipc {
++	int idx, armed, point;
++	u32 worker, held_call, recheck;
++	bool suppressed;
++	struct completion clock_read;
++	struct work_struct delayed_check;
+ 	struct nss_core *core;
+ 	struct nss_boot_slot *slot;
+ 	enum nss_phase phase;
+@@ -121,12 +127,310 @@
+ 	"empty-buffer-sos", "empty-buffer-queue", "data-queue-0",
+ };
+ 
++
++/* 仅在测量模块中。每核独立，主机确认保存后才复用。未确认的记录写满则停止并报告。 */
++#include <linux/debugfs.h>
++#include <linux/module.h>
++#include <linux/seq_file.h>
++#include <linux/vmalloc.h>
++#include <linux/delay.h>
++#define EVENTS 131072
++struct e10_event {
++	u64 ns, key;
++	u32 caller, addr, x, y, z;
++	int result;
++	char event;
++};
++struct e10_log {
++	struct e10_event *items;
++	struct nss_boot_slot *slot;
++	struct dentry *control;
++	atomic_t point;
++	spinlock_t lock;
++	u32 first, count;
++	bool lost;
++	struct mbox_chan *trigger;
++};
++static struct e10_log logs[2];
++static int fault, target;
++bool e10_fail(int point, bool eth);
++bool e10_fail(int point, bool eth) { return fault == point && target == !eth; }
++static atomic_t calls = ATOMIC_INIT(0);
++static void nss_line_set(struct nss_line *line, bool enable);
++static void nss_schedule(struct nss_line *line);
++static int nss_cmd(struct nss_boot_slot *, bool, u32, u32, void *, size_t, size_t, struct nss_result *);
++static const struct file_operations e10_ctrl;
++module_param(fault, int, 0400);
++module_param(target, int, 0400);
++
++
++static void e10_event(struct nss_ipc *ipc, char op, u32 caller, u64 id, u32 addr,
++		      u32 x, u32 y, u32 z, int result)
++{
++	struct e10_log *log = &logs[ipc->idx];
++	struct e10_event *p;
++
++	guard(spinlock_irqsave)(&log->lock);
++	if (log->count - log->first == EVENTS) {
++		log->lost = true;
++		return;
++	}
++	p = &log->items[log->count++ % EVENTS];
++	*p = (struct e10_event){ktime_get_ns(), id, caller, addr, x, y, z, result, op};
++}
++
++static int e10_show(struct seq_file *s, void *v)
++{
++	struct e10_log *log = s->private;
++	u32 i, first, count;
++	bool lost;
++
++	scoped_guard(spinlock_irqsave, &log->lock) {
++		first = log->first;
++		count = log->count;
++		lost = log->lost;
++	}
++	seq_printf(s, "%u %d\n", count, lost);
++	for (i = first; i < count; i++) {
++		struct e10_event *p = &log->items[i % EVENTS];
++
++		seq_printf(s, "%u %llu %c %u %llu %u %u %u %u %d\n", i, p->ns,
++			   p->event, p->caller, p->key, p->addr, p->x, p->y, p->z, p->result);
++	}
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(e10);
++
++
++static int e10_setup(struct nss_ipc *ipc)
++{
++	struct e10_log *log = &logs[ipc->idx];
++	struct dentry *file;
++
++	if (target == ipc->idx && (fault == 7 || fault == 8)) {
++		log->trigger = mbox_request_channel_byname(&ipc->client, "trigger-coredump");
++		if (IS_ERR(log->trigger))
++			return PTR_ERR(log->trigger);
++	}
++	if (!log->items) {
++		log->items = kvcalloc(EVENTS, sizeof(*log->items), GFP_KERNEL);
++		if (!log->items)
++			return -ENOMEM;
++		spin_lock_init(&log->lock);
++		file = debugfs_create_file(ipc->idx ? "e10-1" : "e10-0",
++					   0400, NULL, log, &e10_fops);
++		if (IS_ERR(file)) {
++			kvfree(log->items);
++			log->items = NULL;
++			return PTR_ERR(file);
++		}
++	}
++	log->slot = ipc->slot;
++	file = debugfs_create_file(ipc->idx ? "e10-run1" : "e10-run0",
++				   0200, NULL, log, &e10_ctrl);
++	if (IS_ERR(file))
++		return PTR_ERR(file);
++	log->control = file;
++	return 0;
++}
++
++static void e10_remove(struct nss_ipc *ipc)
++{
++	struct e10_log *log = &logs[ipc->idx];
++
++	debugfs_remove(log->control);
++	log->control = NULL;
++	if (!IS_ERR_OR_NULL(log->trigger))
++		mbox_free_channel(log->trigger);
++	log->trigger = NULL;
++}
++
++static int e10_trigger(struct nss_ipc *ipc)
++{
++	struct mbox_chan *chan = logs[ipc->idx].trigger;
++	int ret;
++
++	if (IS_ERR_OR_NULL(chan))
++		return -ENODEV;
++	spin_lock_bh(&ipc->slot->lock);
++	ret = mbox_send_message(chan, NULL);
++	if (ret >= 0)
++		mbox_client_txdone(chan, 0);
++	e10_event(ipc, 'X', 0, 0, 0, ipc->phase, 0, 0, ret);
++	spin_unlock_bh(&ipc->slot->lock);
++	return ret < 0 ? ret : 0;
++}
++
++/* 持有槽锁。停点以本次调用号和是否仍然占用为准。 */
++static void e10_arrive(struct nss_ipc *ipc, unsigned int point, u32 call)
++{
++	ipc->point = point;
++	ipc->held_call = call;
++	e10_event(ipc, 'W', call, 0, 0, point, 0, 0, 0);
++	atomic_set(&logs[ipc->idx].point, call);
++	wake_up_all(&ipc->slot->idle);
++}
++
++static void e10_wait(struct nss_ipc *ipc, int point, u32 call)
++{
++	struct nss_boot_slot *slot = ipc->slot;
++
++	spin_lock_bh(&slot->lock);
++	e10_arrive(ipc, point, call);
++	spin_unlock_bh(&slot->lock);
++	wait_event_timeout(slot->idle, READ_ONCE(ipc->phase) == NSS_STOPPING, 30 * HZ);
++	spin_lock_bh(&slot->lock);
++	if (ipc->phase != NSS_STOPPING) {
++		e10_event(ipc, 'L', call, 0, 0, point, 0, 0, -ETIMEDOUT);
++		ipc->point = 0;
++		atomic_set(&logs[ipc->idx].point, 0);
++	}
++	spin_unlock_bh(&slot->lock);
++}
++
++static int e10_do(struct nss_ipc *ipc, u64 action)
++{
++	struct nss_boot_slot *slot = ipc->slot;
++	struct nss_result reply = {};
++	u32 iface = NSS_IF_N2H;
++	__be32 words[3] = {};
++	u32 length;
++	int ret;
++
++	/* 单个采集者。只确认已在主机逐条检查完的前缀。 */
++	if ((action >> 32) == 1) {
++		struct e10_log *log = &logs[ipc->idx];
++		u32 upto = lower_32_bits(action);
++
++		guard(spinlock_irqsave)(&log->lock);
++		if (log->lost || upto < log->first || upto > log->count)
++			return -ERANGE;
++		log->first = upto;
++		return 0;
++	}
++
++	switch (action) {
++	case 1:
++		nss_line_set(&ipc->line[2], false);
++		synchronize_irq(ipc->line[2].irq);
++		napi_synchronize(&ipc->line[2].napi);
++		e10_event(ipc, 'H', 0, 0, 0, ipc->cons[1], 0, 0, 0);
++		return 0;
++	case 2:
++		spin_lock_bh(&slot->lock);
++		if (ipc->phase == NSS_ONLINE)
++			nss_line_set(&ipc->line[2], true);
++		spin_unlock_bh(&slot->lock);
++		nss_schedule(&ipc->line[2]);
++		return 0;
++	case 3:
++	case 4:
++	case 7:
++		break;
++	case 8:
++		return e10_trigger(ipc);
++	case 10:
++		break;
++	case 11:
++		iface = 28;
++		break;
++	case 12: {
++		struct nss_buffer *buf;
++		unsigned long id;
++		unsigned int count = 0;
++
++		spin_lock_bh(&slot->lock);
++		xa_for_each(&slot->records->buffers, id, buf) {
++			if (!buf->command && buf->owner == NSS_FW) {
++				e10_event(ipc, 'I', 0, id, buf->dma, 0, 0, 0, 0);
++				count++;
++			}
++		}
++		e10_event(ipc, 'S', count, sizeof(*buf), sizeof(*slot->records),
++			  ipc->stats.loan, ipc->stats.returned, ipc->stats.outstanding, ipc->phase);
++		spin_unlock_bh(&slot->lock);
++		return 0;
++	}
++	case 13:
++		if (!wait_event_timeout(slot->idle, atomic_read(&logs[ipc->idx].point), 5 * HZ))
++			return -ETIMEDOUT;
++		return 0;
++	case 14:
++		spin_lock_bh(&slot->lock);
++		e10_event(ipc, 'G', 0, 0, 0, ipc->prod[1], ipc->cons[1],
++			  le32_to_cpu(READ_ONCE(ipc->core->if_map->h2n_nss_index[1])),
++			  le32_to_cpu(READ_ONCE(ipc->core->if_map->n2h_nss_index[1])));
++		spin_unlock_bh(&slot->lock);
++		return 0;
++	case 15:
++		if (fault != 5)
++			return -EINVAL;
++		complete(&ipc->clock_read);
++		return 0;
++	case 21 ... 24:
++		if (ipc->idx || target)
++			return -EINVAL;
++		spin_lock_bh(&slot->lock);
++		if (ipc->armed) {
++			spin_unlock_bh(&slot->lock);
++			return -EBUSY;
++		}
++		ipc->armed = action - 20;
++		ipc->worker = current->pid;
++		spin_unlock_bh(&slot->lock);
++		action = 7;
++		break;
++	default:
++		return -EINVAL;
++	}
++	length = action == 10 ? 2100 : action == 7 || action == 11 ? 12 : 4;
++	ret = nss_cmd(slot, false, iface, action == 11 ? 7 : action, words,
++		      length, sizeof(words), &reply);
++	e10_event(ipc, 'U', current->pid, action, ret && ret != -EREMOTEIO ? U32_MAX : reply.response,
++		  be32_to_cpu(words[0]), be32_to_cpu(words[1]), be32_to_cpu(words[2]), ret);
++	return 0;
++}
++
++static int e10_control(void *data, u64 action)
++{
++	struct e10_log *log = data;
++	struct nss_boot_slot *slot = log->slot;
++	struct nss_ipc *ipc;
++	int ret;
++
++	spin_lock_bh(&slot->lock);
++	ipc = slot->binding;
++	if (!ipc || (ipc->phase != NSS_ONLINE &&
++		     !(ipc->phase == NSS_DEAD && action == 7))) {
++		spin_unlock_bh(&slot->lock);
++		return -ENODEV;
++	}
++	slot->callers++;
++	spin_unlock_bh(&slot->lock);
++	ret = e10_do(ipc, action);
++	spin_lock_bh(&slot->lock);
++	if (!--slot->callers)
++		wake_up_all(&slot->idle);
++	spin_unlock_bh(&slot->lock);
++	return ret;
++}
++
++DEFINE_DEBUGFS_ATTRIBUTE(e10_ctrl, NULL, e10_control, "%llu\n");
++
++static unsigned int nss_space(struct nss_ipc *, int);
+ static void nss_kick(struct nss_ipc *ipc, int ring)
+ {
+ 	int ret;
+ 
+ 	wmb();
+-	ret = mbox_send_message(ipc->chan[ring], NULL);
++	if (!ring && fault == 4 && target == ipc->idx && !ipc->suppressed) {
++		ipc->suppressed = true;
++		ret = -EIO;
++	} else {
++		ret = mbox_send_message(ipc->chan[ring], NULL);
++	}
++	e10_event(ipc, 'K', 0, atomic64_read(&ipc->sos), 0, ring, ipc->prod[ring],
++		  nss_space(ipc, ring), ret);
+ 	if (ret >= 0)
+ 		mbox_client_txdone(ipc->chan[ring], 0);
+ 	else {
+@@ -207,6 +511,9 @@
+ 	struct device *dev;
+ 	struct nss_tx *tx;
+ 	unsigned long end, now;
++	u32 call = atomic_inc_return(&calls);
++	u32 slot_id = 0;
++	int point = 0;
+ 	int i, ret;
+ 
+ 	spin_lock_bh(&slot->lock);
+@@ -237,9 +544,15 @@
+ 	}
+ 	slot->callers++;
+ 	dev = ipc->core->dev;
++	req->call = call;
++	slot_id = req->buf.id;
++	if (!internal && current->pid == ipc->worker)
++		point = ipc->armed;
+ 	req->buf.owner = NSS_PREPARING;
+ 	spin_unlock_bh(&slot->lock);
+ 
++	if (point == 1)
++		e10_wait(ipc, point, call);
+ 	msg = req->buf.cpu;
+ 	memset(msg, 0, NSS_BUF_SIZE);
+ 	msg->version = cpu_to_le16(1);
+@@ -281,9 +594,14 @@
+ 		.kind = 4,
+ 		.id = cpu_to_le64(req->buf.id),
+ 	};
++	e10_event(ipc, 'P', call, slot_id, req->buf.dma, interface, type, ipc->prod[1], current->pid);
+ 	ipc->stats.sent++;
+ 	end = jiffies + msecs_to_jiffies(NSS_TIMEOUT_MS);
+ 	nss_publish(ipc, 1, 1);
++	if (point == 4)
++		ipc->held_call = call;
++	if (point == 2)
++		e10_arrive(ipc, point, call);
+ 	spin_unlock_bh(&slot->lock);
+ 
+ 	now = jiffies;
+@@ -303,6 +621,11 @@
+ 				     interface, type, ipc->prod[1],
+ 				     le32_to_cpu(READ_ONCE(ipc->core->if_map->h2n_nss_index[1])));
+ 	}
++	if (point == 2 && ipc->phase != NSS_STOPPING) {
++		e10_event(ipc, 'L', call, 0, 0, point, 0, 0, req->status);
++		ipc->point = 0;
++		atomic_set(&logs[ipc->idx].point, 0);
++	}
+ 	ret = req->status;
+ 	spin_unlock_bh(&slot->lock);
+ 	if (!ret || ret == -EREMOTEIO) {
+@@ -310,6 +633,8 @@
+ 		if (!ret)
+ 			memcpy(payload, (u8 *)msg + req->offset + sizeof(*msg), reply->size);
+ 	}
++	if (point == 3 && !ret)
++		e10_wait(ipc, point, call);
+ 	spin_lock_bh(&slot->lock);
+ 	req->caller = false;
+ 	if (req->buf.owner == NSS_HOST)
+@@ -318,6 +643,8 @@
+ 	if (!--slot->callers)
+ 		wake_up_all(&slot->idle);
+ out:
++	e10_event(ipc, 'D', call, slot_id, 0, type, current->pid,
++		  ret == -EREMOTEIO ? reply->response : 0, ret);
+ 	spin_unlock_bh(&slot->lock);
+ 	return ret;
+ }
+@@ -381,6 +708,7 @@
+ 		u32 index = (ipc->prod[0] + i) & (ipc->core->soc->ring_size - 1);
+ 
+ 		buf = ipc->batch[i];
++		e10_event(ipc, 'B', 0, buf->id, buf->dma, index, 0, 0, 0);
+ 		ipc->tx[0][index] = (struct nss_tx) {
+ 			.buffer = cpu_to_le32(buf->dma),
+ 			.size = cpu_to_le16(NSS_BUF_SIZE),
+@@ -409,6 +737,7 @@
+ 		dev_warn_ratelimited(ipc->core->dev, "不能认领归还记录 %llu\n", id);
+ 		return NULL;
+ 	}
++	e10_event(ipc, 'A', 0, id, buf->dma, 0, 0, 0, 0);
+ 	buf->owner = NSS_RETURNING;
+ 	if (!buf->command) {
+ 		xa_erase(&ipc->slot->records->buffers, id);
+@@ -436,6 +765,7 @@
+ 		interface = get_unaligned_le32(p + 4);
+ 		response = get_unaligned_le32(p + 8);
+ 		type = get_unaligned_le32(p + 12);
++		e10_event(ipc, 'M', le16_to_cpu(rx->len), buf->id, buf->dma, interface, type, len, response);
+ 		valid = get_unaligned_le16(p) == 1 && len <= size - sizeof(struct nss_msg);
+ 	}
+ 	if (!buf->command) {
+@@ -455,6 +785,8 @@
+ 			s->h2n += get_unaligned_le32(p + 22 * 4);
+ 			s->n2h += get_unaligned_le32(p + 24 * 4);
+ 			s->total = get_unaligned_le32(p + 30 * 4);
++			e10_event(ipc, 'N', 0, buf->id, get_unaligned_le32(p + 22 * 4),
++				  get_unaligned_le32(p + 24 * 4), s->total, s->free, 0);
+ 			s->syncs++;
+ 			s->sample_ns = ktime_get_ns();
+ 		}
+@@ -471,6 +803,9 @@
+ 	spin_lock_bh(&ipc->slot->lock);
+ 	if (req->waiting && ipc->phase != NSS_STOPPING && ipc->phase != NSS_DEAD) {
+ 		req->waiting = false;
++		e10_event(ipc, 'C', req->call, buf->id, buf->dma, type, response, len, status);
++		if (ipc->armed == 4 && req->call == ipc->held_call)
++			ipc->recheck = req->call;
+ 		req->status = status;
+ 		if (status != -EBADMSG) {
+ 			req->reply.response = response;
+@@ -512,6 +847,8 @@
+ 
+ 		pos = (pos + 1) & mask;
+ 		done++;
++		e10_event(ipc, 'R', 0, le64_to_cpu(rx.id), le32_to_cpu(rx.buffer),
++			  ring, rx.kind, le16_to_cpu(rx.offset), le16_to_cpu(rx.len));
+ 		buf = nss_buf_claim(ipc, &rx);
+ 		if (!buf)
+ 			continue;
+@@ -562,6 +899,7 @@
+ void nss_sos(struct nss_core *core)
+ {
+ 	atomic64_inc(&core->ipc->sos);
++	e10_event(core->ipc, 's', 0, atomic64_read(&core->ipc->sos), 0, 0, 0, 0, 0);
+ 	nss_schedule(&core->ipc->line[0]);
+ }
+ 
+@@ -577,6 +915,8 @@
+ 		if (line->masked) {
+ 			line->masked = false;
+ 			enable_irq(line->irq);
++			if (ring < 0)
++				e10_event(ipc, 'E', 0, 0, 0, 1, line->allowed, line->masked, 0);
+ 		}
+ 	}
+ 	if (ring >= 0) {
+@@ -588,6 +928,21 @@
+ 	}
+ }
+ 
++static void e10_delayed_check(struct work_struct *work)
++{
++	struct nss_ipc *ipc = container_of(work, struct nss_ipc, delayed_check);
++	struct nss_line *line = &ipc->line[2];
++
++	e10_wait(ipc, 4, ipc->held_call);
++	nss_rearm(line);
++	spin_lock_bh(&ipc->slot->lock);
++	e10_event(ipc, 'Q', ipc->held_call, 0, 0, ipc->phase,
++		  line->allowed, line->masked, 0);
++	if (!--ipc->callbacks)
++		wake_up_all(&ipc->slot->idle);
++	spin_unlock_bh(&ipc->slot->lock);
++}
++
+ static int nss_poll(struct napi_struct *napi, int budget)
+ {
+ 	struct nss_line *line = container_of(napi, struct nss_line, napi);
+@@ -605,8 +960,14 @@
+ 	else
+ 		done = nss_n2h_take(ipc, ring, budget);
+ 
+-	if (done < budget && napi_complete_done(napi, done))
++	if (done < budget && napi_complete_done(napi, done)) {
++		if (ring == 1 && READ_ONCE(ipc->recheck)) {
++			WRITE_ONCE(ipc->recheck, 0);
++			if (schedule_work(&ipc->delayed_check))
++				return done;
++		}
+ 		nss_rearm(line);
++	}
+ 	spin_lock_bh(&ipc->slot->lock);
+ 	if (!--ipc->callbacks)
+ 		wake_up_all(&ipc->slot->idle);
+@@ -625,6 +986,8 @@
+ 		line->masked = true;
+ 		disable_irq_nosync(line->irq);
+ 	}
++	if (line == &line->ipc->line[0])
++		e10_event(line->ipc, 'J', 0, 0, 0, enable, line->allowed, line->masked, 0);
+ }
+ 
+ static irqreturn_t nss_fw_dead_irq(int irq, void *data)
+@@ -636,7 +999,9 @@
+ 		spin_unlock_bh(&ipc->slot->lock);
+ 		return IRQ_HANDLED;
+ 	}
++	e10_event(ipc, 'F', 0, 0, 0, ipc->phase, irq, 0, 0);
+ 	ipc->phase = NSS_DEAD;
++	wake_up_all(&ipc->slot->idle);
+ 	nss_line_set(&ipc->line[0], false);
+ 	nss_wake_all(ipc);
+ 	spin_unlock_bh(&ipc->slot->lock);
+@@ -767,6 +1132,8 @@
+ 	struct nss_core *core = ipc->core;
+ 	int i;
+ 
++	e10_remove(ipc);
++	cancel_work_sync(&ipc->delayed_check);
+ 	nss_devlink_unregister(ipc);
+ 	if (ipc->dead_requested)
+ 		free_irq(ipc->dead_irq, ipc);
+@@ -810,6 +1177,9 @@
+ 	ipc = kzalloc_obj(*ipc);
+ 	if (!ipc)
+ 		return -ENOMEM;
++	init_completion(&ipc->clock_read);
++	INIT_WORK(&ipc->delayed_check, e10_delayed_check);
++	ipc->idx = core->eth_dev ? 0 : 1;
+ 	ipc->slot = core->slot;
+ 	ipc->slot->records = kzalloc_obj(*ipc->slot->records);
+ 	if (!ipc->slot->records) {
+@@ -878,6 +1248,9 @@
+ 		if (ret)
+ 			goto fail;
+ 	}
++	ret = e10_setup(ipc);
++	if (ret)
++		goto fail;
+ 	return 0;
+ fail:
+ 	nss_ipc_put(ipc);
+@@ -924,13 +1297,28 @@
+ 		napi_enable(&ipc->line[i].napi);
+ 	ipc->polling = true;
+ 	nss_line_set(&ipc->line[1], true);
+-	nss_line_set(&ipc->line[2], true);
++	if (fault != 3 || target != ipc->idx)
++		nss_line_set(&ipc->line[2], true);
+ 	enable_irq(ipc->dead_irq);
+ 	ipc->dead_enabled = true;
+ 
+ 	start = ktime_get();
+ 	ret = nss_cmd(core->slot, true, NSS_IF_N2H, NSS_NO_COALESCE, data, 4, 4, &reply);
+ 	times[0] = ktime_us_delta(ktime_get(), start);
++	if (fault == 3 && target == ipc->idx && ret == -ETIMEDOUT) {
++		u32 prod = le32_to_cpu(READ_ONCE(core->if_map->n2h_nss_index[1]));
++		u32 pos = ipc->cons[1];
++
++		dma_rmb();
++		e10_event(ipc, 'V', 0, 0, 0, pos, prod, ipc->line[2].masked, ret);
++		while (prod < core->soc->ring_size && pos != prod) {
++			struct nss_rx rx = ipc->rx[1][pos];
++
++			e10_event(ipc, 'Y', 0, le64_to_cpu(rx.id), le32_to_cpu(rx.buffer),
++				  pos, rx.kind, le16_to_cpu(rx.offset), le16_to_cpu(rx.len));
++			pos = (pos + 1) & (core->soc->ring_size - 1);
++		}
++	}
+ 	if (ret) {
+ 		if (ret == -EREMOTEIO)
+ 			dev_err(core->dev, "关闭合并被拒绝，答复 %u，错误 %u，等待 %u us\n",
+@@ -961,6 +1349,12 @@
+ 	if (memcmp(pool, expected[core->eth_dev ? 0 : 1], sizeof(pool)))
+ 		return -EBADMSG;
+ 
++	if (fault == 7 && target == ipc->idx) {
++		ret = e10_trigger(ipc);
++		if (ret)
++			return ret;
++		wait_event_timeout(ipc->slot->idle, READ_ONCE(ipc->phase) == NSS_DEAD, 10 * HZ);
++	}
+ 	spin_lock_bh(&ipc->slot->lock);
+ 	if (ipc->phase != NSS_STARTING) {
+ 		spin_unlock_bh(&ipc->slot->lock);
+@@ -970,8 +1364,15 @@
+ 	memcpy(ipc->stats.wait_us, times, sizeof(times));
+ 	ipc->stats.opened_ns = ktime_get_ns();
+ 	ipc->phase = NSS_ONLINE;
++	e10_event(ipc, 'O', 0, 0, 0, pool[0], pool[1], pool[2], 0);
+ 	nss_line_set(&ipc->line[0], true);
+ 	spin_unlock_bh(&ipc->slot->lock);
++	if (fault == 5) {
++		dev_info(core->dev, "e10 clock %d begin\n", ipc->idx);
++		if (!wait_for_completion_timeout(&ipc->clock_read, 120 * HZ))
++			dev_warn(core->dev, "e10 clock %d missed\n", ipc->idx);
++		dev_info(core->dev, "e10 clock %d end\n", ipc->idx);
++	}
+ 	return 0;
+ }
+ 
+@@ -983,6 +1384,18 @@
+ 	spin_lock_bh(&ipc->slot->lock);
+ 	ipc->slot->binding = NULL;
+ 	ipc->phase = NSS_STOPPING;
++	e10_event(ipc, 'T', ipc->held_call, ipc->point, 0, ipc->slot->callers,
++		  ipc->callbacks, ipc->stats.outstanding, 0);
++	if (ipc->point && ipc->point < 4) {
++		for (i = 0; i < NSS_MAX_CMD; i++) {
++			struct nss_request *q = &ipc->slot->records->cmd[i];
++
++			if (q->call == ipc->held_call)
++				e10_event(ipc, 'w', q->call, q->buf.id, q->buf.dma,
++					  q->buf.owner, q->caller, q->waiting, q->status);
++		}
++	}
++	wake_up_all(&ipc->slot->idle);
+ 	for (i = 0; i < ARRAY_SIZE(ipc->line); i++)
+ 		nss_line_set(&ipc->line[i], false);
+ 	spin_unlock_bh(&ipc->slot->lock);
+@@ -1007,6 +1420,7 @@
+ 	dev_info(core->dev, "停止时未归还的空缓冲 %llu，命令 %d，已交出 %llu，已认领 %llu\n",
+ 		 ipc->stats.outstanding, pending, ipc->stats.loan, ipc->stats.returned);
+ 	spin_unlock_bh(&ipc->slot->lock);
++	e10_event(ipc, 'Z', 0, 0, 0, ipc->slot->callers, ipc->callbacks, ipc->stats.outstanding, 0);
+ 	if (!shutdown)
+ 		nss_ipc_put(ipc);
+ }
+--- a/nss_main.c
++++ b/nss_main.c
+@@ -44,6 +44,7 @@
+ #include <asm/byteorder.h>
+ 
+ #include "nss.h"
++bool e10_fail(int point, bool eth);
+ 
+ /* How long the firmware gets to say that it is up */
+ #define NSS_READY_TIMEOUT_MS	5000
+@@ -370,7 +371,7 @@
+ 
+ 	ret = nss_wait_ready(core);
+ 	if (!ret && core->eth_dev)
+-		ret = nss_edma_settle(core);
++		ret = e10_fail(2, true) ? -ETIMEDOUT : nss_edma_settle(core);
+ 	if (ret) {
+ 		nss_boot_undo(core);
+ 		return ret;

@@ -1,0 +1,192 @@
+{
+  "题目": "E-0011",
+  "硬件环": {
+    "四环": [
+      4,
+      5,
+      6,
+      7
+    ],
+    "分散": [
+      4,
+      5,
+      6,
+      7,
+      1,
+      3
+    ],
+    "分离": [
+      4,
+      5,
+      6,
+      7,
+      1,
+      3
+    ]
+  },
+  "中断对应核心": {
+    "四环": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "分散": [
+      0,
+      1,
+      2,
+      3,
+      0,
+      3
+    ],
+    "分离": [
+      0,
+      1,
+      2,
+      3,
+      0,
+      1
+    ]
+  },
+  "逐发包环": {
+    "四环": [
+      4,
+      5,
+      6,
+      7,
+      4,
+      5,
+      4,
+      5,
+      6,
+      7,
+      4,
+      5,
+      6,
+      7
+    ],
+    "分散": [
+      1,
+      3,
+      6,
+      3,
+      1,
+      5,
+      4,
+      5,
+      6,
+      7,
+      4,
+      5,
+      6,
+      7
+    ],
+    "分离": [
+      1,
+      3,
+      1,
+      3,
+      1,
+      3,
+      4,
+      5,
+      6,
+      7,
+      4,
+      5,
+      6,
+      7
+    ]
+  },
+  "每遍": [
+    "单口",
+    "两口",
+    "三口",
+    "转发下行",
+    "转发上行",
+    "混合下行",
+    "混合上行"
+  ],
+  "遍数": 3,
+  "产物": {
+    "四环": {
+      "文件": "/mnt/nvmefs/Hobbies/buffalo-wxr-5950ax12/openwrt-nss-flowtable-adaptation/worktrees/openwrt-nss-adaptation-workrepo/tmp/p2-communication/out/layout0.itb",
+      "sha256": "0de9e51bb9e963b5f1610b2664c22d5518f1732351fe9f0dbf942334a27aa875",
+      "字节": 16449800,
+      "板上文件": {
+        "镜像里的模块:qcom-nss": "71597e0f23cb3e7ce163cebbc250c12f",
+        "镜像里的模块:ipq807x-eth": "6d6135fe48d1752bb886cfb467704485",
+        "固件:qca-nss0.bin": "b175e185073dea7f37a1bec7eb3285a1",
+        "固件:qca-nss1.bin": "5f4ab5975d6828817d18500986449c85"
+      },
+      "模块和固件sha256": {
+        "lib/modules/6.18.44/qcom-nss.ko": "4ec7d0ca1f2b756dc92535d28a8dc2e588c845684670f3e5de886d3e8a561171",
+        "lib/modules/6.18.44/ipq807x-eth.ko": "c36d0a0bb2ee659457db1996f67ce368803b895d72efa512716167d2b12d6da9",
+        "lib/firmware/qca-nss0.bin": "1c3badac4694554a89f556d7a9c22310cb8cab8e9d263a12e99e19ed734e26cd",
+        "lib/firmware/qca-nss1.bin": "67ab46b29b62441e8de8be89137dba323ab4e9c4f152f875055b822a81348c6a"
+      },
+      "设备树sha256": "a97f8736c7645108100476aad7fda6d9696d9ec8167ede63bc4535db6117e8f3"
+    },
+    "分散": {
+      "文件": "/mnt/nvmefs/Hobbies/buffalo-wxr-5950ax12/openwrt-nss-flowtable-adaptation/worktrees/openwrt-nss-adaptation-workrepo/tmp/p2-communication/out/layout1.itb",
+      "sha256": "c4bc1c08161c8e552e0e529e84c8a96c657eba2256d829a8462db109bc22a9a5",
+      "字节": 16449792,
+      "板上文件": {
+        "镜像里的模块:qcom-nss": "71597e0f23cb3e7ce163cebbc250c12f",
+        "镜像里的模块:ipq807x-eth": "6d6135fe48d1752bb886cfb467704485",
+        "固件:qca-nss0.bin": "b175e185073dea7f37a1bec7eb3285a1",
+        "固件:qca-nss1.bin": "5f4ab5975d6828817d18500986449c85"
+      },
+      "模块和固件sha256": {
+        "lib/modules/6.18.44/qcom-nss.ko": "4ec7d0ca1f2b756dc92535d28a8dc2e588c845684670f3e5de886d3e8a561171",
+        "lib/modules/6.18.44/ipq807x-eth.ko": "c36d0a0bb2ee659457db1996f67ce368803b895d72efa512716167d2b12d6da9",
+        "lib/firmware/qca-nss0.bin": "1c3badac4694554a89f556d7a9c22310cb8cab8e9d263a12e99e19ed734e26cd",
+        "lib/firmware/qca-nss1.bin": "67ab46b29b62441e8de8be89137dba323ab4e9c4f152f875055b822a81348c6a"
+      },
+      "设备树sha256": "a97f8736c7645108100476aad7fda6d9696d9ec8167ede63bc4535db6117e8f3"
+    },
+    "分离": {
+      "文件": "/mnt/nvmefs/Hobbies/buffalo-wxr-5950ax12/openwrt-nss-flowtable-adaptation/worktrees/openwrt-nss-adaptation-workrepo/tmp/p2-communication/out/layout2.itb",
+      "sha256": "6ac99c0229ec89c4b6126325fe6e196ce45eeade9e1f06938a821084ad317452",
+      "字节": 16449796,
+      "板上文件": {
+        "镜像里的模块:qcom-nss": "71597e0f23cb3e7ce163cebbc250c12f",
+        "镜像里的模块:ipq807x-eth": "6d6135fe48d1752bb886cfb467704485",
+        "固件:qca-nss0.bin": "b175e185073dea7f37a1bec7eb3285a1",
+        "固件:qca-nss1.bin": "5f4ab5975d6828817d18500986449c85"
+      },
+      "模块和固件sha256": {
+        "lib/modules/6.18.44/qcom-nss.ko": "4ec7d0ca1f2b756dc92535d28a8dc2e588c845684670f3e5de886d3e8a561171",
+        "lib/modules/6.18.44/ipq807x-eth.ko": "c36d0a0bb2ee659457db1996f67ce368803b895d72efa512716167d2b12d6da9",
+        "lib/firmware/qca-nss0.bin": "1c3badac4694554a89f556d7a9c22310cb8cab8e9d263a12e99e19ed734e26cd",
+        "lib/firmware/qca-nss1.bin": "67ab46b29b62441e8de8be89137dba323ab4e9c4f152f875055b822a81348c6a"
+      },
+      "设备树sha256": "a97f8736c7645108100476aad7fda6d9696d9ec8167ede63bc4535db6117e8f3"
+    }
+  },
+  "文件校验": {
+    "variant-e11.diff": "83a6a1ab9118e7702773444b4052bb25b12fc70e795c4f87334350d1826b1ca4",
+    "离线核对.py": "c8e6368c22a74361e62c28c8f2de487f97e10c550614834b8499f776d70ec62e",
+    "E-0011.py": "3a59546cbb14a3bc00397a3e668ba27adcd32e4958920316c3e2ea2146376a3a",
+    "采样.py": "4c5b2f3874eab6f7c589d290f7202f21ada20564745529f5870068037b062652"
+  },
+  "计量": "长流全程记录，主负载的三个十秒段分别用接收端实际字节和时长；开销在共同起止内另取两次。三口按报告 1.4 的共同时间取逐秒接收记录。 每一段内另取两次计数，暂停帧和丢包区分采样时段及整遍，驱动丢包扣除硬件部分。",
+  "依赖脚本": {
+    "E-0010.py": "1172b708d0e2364fba15a8466229be918b9221bb0e5bc39733825c1b5cf7182e",
+    "引导.py": "56c07b6fef6a1fd6f2caf55bfb74306e9b3120e7e161175f9fae91c34ce015a8",
+    "测试网卡.py": "9425de02bc4a5a50a909d4015a2207e55402846660bd86687413a0fa20b87fdc"
+  },
+  "引用校验": {
+    "上机实验/E-0001/E-0001.py": "080beec40ac7ca9a58fd5dedcb6acdc823e1e6db856c4065a77ac46f60cef05c",
+    "上机实验/E-0002/E-0002.py": "7d00ec4ea3b8fb6b59c1a5eed46dd882c4edbfa42227d800c76b37bfb48493d5",
+    "上机实验/E-0003/E-0003.py": "9e2f0c9fb7db6c7ae447a985d1a562eb9ebb6db8862ead30869ede4588f7457b",
+    "上机实验/E-0004/E-0004.py": "5cc9f5bef6f010e9e5b9ac4ad89cade41aca9a3dabbc1c71f80335437dd70539",
+    "上机实验/E-0005/E-0005.py": "f96e977b4c51cb5c544d32fb04db9c61a6ab45b04bbe62197161b789f5005909",
+    "上机实验/E-0006/E-0006.py": "93b8ee2e16fd190b8ba81a073f8bdc527cadcc4fd3f6540ff367b5c6688289f1",
+    "上机实验/E-0009/E-0009.py": "31c7df665c4c96cf7dc8ba3929bb93183c0167819700d7c2141efed7474b3149",
+    "脚本/lab.py": "411ae3aa3c86e9569e1e21814d7144e9353a022325fc74c3354f408518aa3952",
+    "脚本/boot-ram.py": "fbcf17aaf9746fe115623a85081b8cad327daf6f6bbf7be4f947e8d105e99d91",
+    "脚本/test-network.py": "c889ae156561309f671b447b663b74b06badd930470f86a0a84941f7faca2c15"
+  },
+  "报告第一节sha256": "58117e00e1255a8445d035ac2a7be79b3f8218c8abda6414ee5e90a37e82002a"
+}
